@@ -4,11 +4,14 @@ import { listen } from "@tauri-apps/api/event";
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { applyPlate, errorText } from "./api.js";
 import ClipPage from "./components/ClipPage.vue";
+import CounterPage from "./components/CounterPage.vue";
 import CustomPreview from "./components/CustomPreview.vue";
 import DictionaryPage from "./components/DictionaryPage.vue";
 import FavoritesPage from "./components/FavoritesPage.vue";
 import GameHub from "./components/GameHub.vue";
 import SettingsPage from "./components/SettingsPage.vue";
+import VideoDownload from "./components/VideoDownload.vue";
+import SearchPage from "./components/SearchPage.vue";
 
 const defaultBox = { position: "bottom", background: "#f4efe6", size: "medium", caption: true };
 const snapshot = ref(null);
@@ -18,11 +21,18 @@ const customPreview = ref(null);
 const favoritesOpen = ref(false);
 const gameOpen = ref(false);
 const dictOpen = ref(false);
+const videoOpen = ref(false);
+const searchOpen = ref(false);
+const counterOpen = ref(false);
+const searchResults = ref([]);
 const favorites = ref([]);
 const busy = ref(false);
 const saving = ref(false);
 const error = ref("");
 const autostart = ref(false);
+const homeQuery = ref("");
+const searchKeyword = ref("");
+const searching = ref(false);
 
 const WORD_REFRESH_KEY = "wordRefreshMinutes";
 const rawRefresh = window.localStorage.getItem(WORD_REFRESH_KEY);
@@ -32,6 +42,7 @@ const wordRefresh = ref(Number.isFinite(parsedRefresh) && parsedRefresh >= 0 ? p
 const wordBox = computed(() => (snapshot.value && snapshot.value.wordBox) || defaultBox);
 const level = computed(() => (snapshot.value && snapshot.value.level) || "cet4");
 const wallpaperSource = computed(() => (snapshot.value && snapshot.value.wallpaperSource) || "auto");
+const keyword = computed(() => (snapshot.value && snapshot.value.keyword) || "");
 
 const LEVEL_LABELS = { cet4: "四级", cet6: "六级", kaoyan: "考研", ielts: "雅思", toefl: "托福", gre: "GRE", "jp-n5": "日语 N5", "jp-n4": "日语 N4", "jp-n3": "日语 N3", "jp-n2": "日语 N2", "jp-n1": "日语 N1" };
 const SOURCE_LABELS = { bing: "Bing 每日壁纸", wallhaven: "Wallhaven", picsum: "Lorem Picsum" };
@@ -73,7 +84,7 @@ async function refreshWord() {
   if (!snapshot.value || busy.value || saving.value) {
     return;
   }
-  if (settingsOpen.value || customPreview.value || favoritesOpen.value || dictOpen.value || gameOpen.value || clip.value) {
+  if (settingsOpen.value || customPreview.value || favoritesOpen.value || dictOpen.value || gameOpen.value || clip.value || searchOpen.value || videoOpen.value || counterOpen.value) {
     return;
   }
   try {
@@ -227,13 +238,21 @@ async function saveWordBox(draft) {
   saving.value = true;
   error.value = "";
   try {
-    const { level: nextLevel, wallpaperSource: nextSource, wordRefresh: nextRefresh, autostart: nextAutostart, ...wordBox } = draft;
+    const { level: nextLevel, wallpaperSource: nextSource, wordRefresh: nextRefresh, autostart: nextAutostart, keyword: nextKeyword, ...wordBox } = draft;
     await acceptPlate(await invoke("set_word_box", { wordBox }));
     if (nextLevel && nextLevel !== level.value) {
       await acceptPlate(await invoke("set_word_level", { level: nextLevel }));
     }
     if (nextSource && nextSource !== wallpaperSource.value) {
       snapshot.value = await invoke("set_wallpaper_source", { source: nextSource });
+    }
+    if (String(nextKeyword || "").trim() !== keyword.value.trim()) {
+      snapshot.value = await invoke("set_wallpaper_keyword", { keyword: nextKeyword || "" });
+      try {
+        await acceptPlate(await invoke("switch_wallpaper", { random: false }));
+      } catch (err) {
+        error.value = errorText(err, "关键词壁纸没搜到");
+      }
     }
     if (Boolean(nextAutostart) !== Boolean(autostart.value)) {
       autostart.value = await invoke("set_autostart", { enabled: Boolean(nextAutostart) });
@@ -274,6 +293,50 @@ function openDictionary() {
   settingsOpen.value = false;
   favoritesOpen.value = false;
 }
+
+function openSearch() {
+  searchOpen.value = true;
+  settingsOpen.value = false;
+  favoritesOpen.value = false;
+  dictOpen.value = false;
+  gameOpen.value = false;
+  error.value = "";
+  runSearch(homeQuery.value.trim());
+}
+
+async function runSearch(text) {
+  const query = String(text || "").trim();
+  searchKeyword.value = query;
+  homeQuery.value = query;
+  searchOpen.value = true;
+  if (!query) {
+    searchResults.value = [];
+    return;
+  }
+  searching.value = true;
+  error.value = "";
+  try {
+    searchResults.value = await invoke("search_wallpapers", { keyword: query, count: 18 });
+  } catch (err) {
+    searchResults.value = [];
+    error.value = errorText(err, "没有搜到壁纸");
+  } finally {
+    searching.value = false;
+  }
+}
+
+async function useSearchHit(hit) {
+  busy.value = true;
+  error.value = "";
+  try {
+    await acceptPlate(await invoke("use_searched_wallpaper", { url: hit.url, label: hit.label }));
+    searchOpen.value = false;
+  } catch (err) {
+    error.value = errorText(err, "没有换成这张壁纸");
+  } finally {
+    busy.value = false;
+  }
+}
 </script>
 
 <template>
@@ -311,11 +374,24 @@ function openDictionary() {
     :wallpaper-source="wallpaperSource"
     :word-refresh="wordRefresh"
     :autostart="autostart"
+    :keyword="keyword"
     :saving="saving"
     :error="error"
     @save="saveWordBox"
     @back="settingsOpen = false"
   />
+  <SearchPage
+    v-else-if="searchOpen"
+    :initial-keyword="searchKeyword"
+    :results="searchResults"
+    :busy="searching || busy"
+    :error="error"
+    @search="runSearch"
+    @use="useSearchHit"
+    @back="searchOpen = false"
+  />
+  <VideoDownload v-else-if="videoOpen" @back="videoOpen = false" />
+  <CounterPage v-else-if="counterOpen" @back="counterOpen = false" />
   <main v-else class="wallish-home">
     <header class="wallish-home__header">
       <p class="wallish-home__brand">WALLISH</p>
@@ -340,6 +416,23 @@ function openDictionary() {
         </button>
       </div>
     </header>
+
+    <section class="wallish-home__search">
+      <input
+        v-model="homeQuery"
+        class="wallish-home__searchinput"
+        type="text"
+        placeholder="搜壁纸：nature、city、猫…"
+        @keyup.enter="runSearch(homeQuery)"
+      />
+      <button class="wallish-home__searchgo" type="button" :disabled="searching || busy" @click="runSearch(homeQuery)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="8" />
+          <path d="m21 21-4.3-4.3" />
+        </svg>
+        <span>搜索</span>
+      </button>
+    </section>
 
     <section class="wallish-home__wordbar">
       <div class="wallish-home__wordmain">
@@ -428,6 +521,19 @@ function openDictionary() {
         </span>
         <span class="wallish-home__optlabel">收藏列表</span>
       </button>
+      <button class="wallish-home__opt" type="button" @click="counterOpen = true">
+        <span class="wallish-home__opticon wallish-home__opticon--counter">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M10 6h10" />
+            <path d="M10 12h10" />
+            <path d="M10 18h10" />
+            <path d="M4 6h.01" />
+            <path d="M4 12h.01" />
+            <path d="M4 18h.01" />
+          </svg>
+        </span>
+        <span class="wallish-home__optlabel">每日计数</span>
+      </button>
       <button class="wallish-home__opt" type="button" @click="openDictionary">
         <span class="wallish-home__opticon wallish-home__opticon--search">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -448,6 +554,15 @@ function openDictionary() {
           </svg>
         </span>
         <span class="wallish-home__optlabel">填字游戏</span>
+      </button>
+      <button class="wallish-home__opt" type="button" :disabled="busy" @click="videoOpen = true">
+        <span class="wallish-home__opticon wallish-home__opticon--video">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="5 3 19 12 5 21" />
+            <path d="M21 12V4a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8z" />
+          </svg>
+        </span>
+        <span class="wallish-home__optlabel">下载视频</span>
       </button>
       <button v-if="snapshot && snapshot.word" class="wallish-home__opt" type="button" @click="watchWord">
         <span class="wallish-home__opticon wallish-home__opticon--word">

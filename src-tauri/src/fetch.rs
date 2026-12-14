@@ -612,18 +612,18 @@ struct WallhavenResp {
     data: Option<Vec<WallhavenItem>>,
 }
 
-#[derive(Deserialize)]
-struct WallhavenItem {
-    path: Option<String>,
-    resolution: Option<String>,
-}
-
 /// Wallhaven 壁纸站，免 key（purity=100 仅安全图）。图片直链在 `path`（w.wallhaven.cc）。
-pub async fn list_wallhaven(count: u8) -> Vec<Wallpaper> {
+pub async fn list_wallhaven(count: u8, keyword: &str) -> Vec<Wallpaper> {
     let raw = format!("{:x}", now_micros());
     let seed = &raw[raw.len().saturating_sub(6)..];
+    let query = keyword.trim();
+    let search = if query.is_empty() {
+        String::new()
+    } else {
+        format!("&q={}", encode_component(query))
+    };
     let url = format!(
-        "https://wallhaven.cc/api/v1/search?categories=111&purity=100&ratios=16x9&sorting=random&atleast=1920x1080&per_page={}&seed={seed}",
+        "https://wallhaven.cc/api/v1/search?categories=111&purity=100&ratios=16x9&sorting=random&atleast=1920x1080&per_page={}&seed={seed}{search}",
         count.clamp(1, 24)
     );
     let Ok(response) = request(&url, 15, true).await else {
@@ -675,6 +675,390 @@ pub async fn list_picsum(count: u8) -> Vec<Wallpaper> {
             })
         })
         .collect()
+}
+
+#[derive(Deserialize)]
+struct WallhavenItem {
+    path: Option<String>,
+    resolution: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    thumbs: Option<WallhavenThumbs>,
+}
+
+#[derive(Deserialize)]
+struct WallhavenThumbs {
+    #[serde(default)]
+    large: Option<String>,
+    #[serde(default)]
+    original: Option<String>,
+}
+
+/// 首页搜索用：一条候选壁纸（带缩略图直链和原图直链）。
+#[derive(Clone, Debug)]
+pub struct WallpaperHit {
+    pub id: String,
+    pub url: String,
+    pub thumb: String,
+    pub label: String,
+}
+
+/// 按关键词在 Wallhaven 搜索，返回带缩略图的候选列表（需代理）。
+pub async fn search_wallhaven(keyword: &str, count: u8) -> Vec<WallpaperHit> {
+    let raw = format!("{:x}", now_micros());
+    let seed = &raw[raw.len().saturating_sub(6)..];
+    let query = keyword.trim();
+    let search = if query.is_empty() {
+        String::new()
+    } else {
+        format!("&q={}", encode_component(query))
+    };
+    let url = format!(
+        "https://wallhaven.cc/api/v1/search?categories=111&purity=100&ratios=16x9&sorting=relevance&atleast=1920x1080&per_page={}&seed={seed}{search}",
+        count.clamp(1, 24)
+    );
+    let Ok(response) = request(&url, 18, true).await else {
+        return Vec::new();
+    };
+    let Ok(info) = response.json::<WallhavenResp>().await else {
+        return Vec::new();
+    };
+    info.data
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|item| {
+            let path = item.path?;
+            let thumbs = item.thumbs?;
+            let thumb = thumbs.large.or(thumbs.original)?;
+            let id = item.id.unwrap_or_else(|| path.clone());
+            let resolution = item.resolution.unwrap_or_default();
+            Some(WallpaperHit {
+                id,
+                url: path,
+                thumb,
+                label: if resolution.is_empty() { "Wallhaven".into() } else { resolution },
+            })
+        })
+        .collect()
+}
+
+/// 一个可下载的视频版本。
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoVariant {
+    pub url: String,
+    pub label: String,
+    pub duration: Option<f64>,
+}
+
+/// 解析出的视频信息（支持 X / Instagram）。
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoInfo {
+    pub author: String,
+    pub handle: String,
+    pub text: String,
+    pub thumbnail: String,
+    pub variants: Vec<VideoVariant>,
+}
+
+/// 从推文链接里取出数字 status id（支持 x.com / twitter.com / 短链跳转后的长链）。
+fn x_status_id(link: &str) -> Option<String> {
+    let marker = "/status/";
+    let start = link.find(marker)? + marker.len();
+    let digits: String = link[start..].chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        Some(digits)
+    }
+}
+
+fn video_label(width: u64, height: u64) -> String {
+    if width > 0 && height > 0 {
+        format!("{width} × {height}")
+    } else {
+        "原始画质".to_string()
+    }
+}
+
+fn parse_fx(value: &serde_json::Value) -> Option<VideoInfo> {
+    let tweet = &value["tweet"];
+    let videos = tweet["media"]["videos"].as_array()?;
+    let mut variants = Vec::new();
+    let mut thumbnail = String::new();
+    for item in videos {
+        let Some(url) = item["url"].as_str().filter(|text| !text.is_empty()) else {
+            continue;
+        };
+        if thumbnail.is_empty() {
+            thumbnail = item["thumbnail_url"].as_str().unwrap_or("").to_string();
+        }
+        variants.push(VideoVariant {
+            url: url.to_string(),
+            label: video_label(item["width"].as_u64().unwrap_or(0), item["height"].as_u64().unwrap_or(0)),
+            duration: item["duration"].as_f64(),
+        });
+    }
+    if variants.is_empty() {
+        return None;
+    }
+    Some(VideoInfo {
+        author: tweet["author"]["name"].as_str().unwrap_or("").to_string(),
+        handle: tweet["author"]["screen_name"].as_str().unwrap_or("").to_string(),
+        text: tweet["text"].as_str().unwrap_or("").to_string(),
+        thumbnail,
+        variants,
+    })
+}
+
+fn parse_vx(value: &serde_json::Value) -> Option<VideoInfo> {
+    let items = value["media_extended"].as_array()?;
+    let mut variants = Vec::new();
+    let mut thumbnail = String::new();
+    for item in items {
+        let kind = item["type"].as_str().unwrap_or("");
+        if kind != "video" && kind != "gif" {
+            continue;
+        }
+        let Some(url) = item["url"].as_str().filter(|text| !text.is_empty()) else {
+            continue;
+        };
+        if thumbnail.is_empty() {
+            thumbnail = item["thumbnail_url"].as_str().unwrap_or("").to_string();
+        }
+        variants.push(VideoVariant {
+            url: url.to_string(),
+            label: video_label(
+                item["size"]["width"].as_u64().unwrap_or(0),
+                item["size"]["height"].as_u64().unwrap_or(0),
+            ),
+            duration: None,
+        });
+    }
+    if variants.is_empty() {
+        return None;
+    }
+    Some(VideoInfo {
+        author: value["user_name"].as_str().unwrap_or("").to_string(),
+        handle: value["user_screen_name"].as_str().unwrap_or("").to_string(),
+        text: value["text"].as_str().unwrap_or("").to_string(),
+        thumbnail,
+        variants,
+    })
+}
+
+/// 解析 X 视频直链：先用 fxtwitter，失败再用 vxtwitter，都是免 key 的公开接口（X 需代理）。
+pub async fn resolve_x_video(link: &str) -> Result<VideoInfo, String> {
+    let trimmed = link.trim();
+    if trimmed.is_empty() {
+        return Err("先粘贴一条 X 视频链接".into());
+    }
+    let normalized = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let id = match x_status_id(&normalized) {
+        Some(id) => id,
+        None => {
+            // t.co 短链：跟随跳转后再取 ID。
+            let resolved = request(&normalized, 15, true)
+                .await
+                .map(|response| response.url().to_string())
+                .unwrap_or_default();
+            x_status_id(&resolved).ok_or_else(|| "这个链接里没有推文 ID".to_string())?
+        }
+    };
+    let fx = format!("https://api.fxtwitter.com/status/{id}");
+    if let Ok(response) = request(&fx, 15, true).await {
+        if let Ok(value) = response.json::<serde_json::Value>().await {
+            if let Some(info) = parse_fx(&value) {
+                return Ok(info);
+            }
+        }
+    }
+    let vx = format!("https://api.vxtwitter.com/status/{id}");
+    if let Ok(response) = request(&vx, 15, true).await {
+        if let Ok(value) = response.json::<serde_json::Value>().await {
+            if let Some(info) = parse_vx(&value) {
+                return Ok(info);
+            }
+        }
+    }
+    Err("没在这个链接里找到视频（可能是纯图片/文字推文，或需要开着代理）".into())
+}
+
+/// 从链接里判断是哪个平台。
+pub fn video_platform(link: &str) -> &'static str {
+    let lower = link.to_lowercase();
+    if lower.contains("instagram.com") {
+        "instagram"
+    } else if lower.contains("twitter.com") || lower.contains("x.com") || lower.contains("t.co") {
+        "x"
+    } else {
+        "unknown"
+    }
+}
+
+fn instagram_shortcode(link: &str) -> Option<String> {
+    for marker in ["/reel/", "/reels/", "/p/", "/tv/", "/share/"] {
+        if let Some(start) = link.find(marker) {
+            let rest = &link[start + marker.len()..];
+            let code: String = rest
+                .chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '-')
+                .collect();
+            if !code.is_empty() {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
+/// 跑一次 yt-dlp，返回标准输出。yt-dlp 未安装时给出明确提示。
+fn run_yt_dlp(args: &[&str]) -> Result<String, String> {
+    use std::process::Command;
+    let output = Command::new("yt-dlp")
+        .args(args)
+        .output()
+        .map_err(|err| format!("需要 yt-dlp 才能下载 Instagram（未找到命令：{err}）"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let reason = stderr
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("未知错误")
+            .trim()
+            .to_string();
+        return Err(format!("yt-dlp 执行失败：{reason}"));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn yt_dlp_json(link: &str) -> Result<serde_json::Value, String> {
+    let raw = run_yt_dlp(&["--no-playlist", "--no-warnings", "--skip-download", "-j", link])?;
+    serde_json::from_str(&raw).map_err(|err| format!("读取 yt-dlp 结果失败（{err}）"))
+}
+
+/// 解析 Instagram 视频：用本机 yt-dlp 提取标题/封面/画质（免登录，公开帖即可）。
+pub async fn resolve_instagram_video(link: &str) -> Result<VideoInfo, String> {
+    let trimmed = link.trim();
+    if trimmed.is_empty() {
+        return Err("先粘贴一条 Instagram 链接".into());
+    }
+    let normalized = if trimmed.starts_with("http") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    if instagram_shortcode(&normalized).is_none() {
+        return Err("这个链接里没有识别到 Instagram 帖子".into());
+    }
+    let info = yt_dlp_json(&normalized)?;
+
+    let thumbnail = info["thumbnail"]
+        .as_str()
+        .map(|text| text.to_string())
+        .or_else(|| {
+            info["thumbnails"]
+                .as_array()
+                .and_then(|list| list.last())
+                .and_then(|item| item["url"].as_str())
+                .map(|text| text.to_string())
+        })
+        .unwrap_or_default();
+    let author = info["uploader"]
+        .as_str()
+        .or_else(|| info["channel"].as_str())
+        .unwrap_or("Instagram")
+        .to_string();
+    let handle = info["uploader_id"]
+        .as_str()
+        .or_else(|| info["channel"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let text = info["title"]
+        .as_str()
+        .or_else(|| info["description"].as_str())
+        .unwrap_or("")
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string();
+
+    let width = info["width"].as_u64().unwrap_or(0);
+    let height = info["height"].as_u64().unwrap_or(0);
+    let duration = info["duration"].as_f64();
+    let label = if width > 0 && height > 0 {
+        format!("{} × {}", width, height)
+    } else {
+        "最高画质".to_string()
+    };
+
+    Ok(VideoInfo {
+        author,
+        handle,
+        text,
+        thumbnail,
+        // Instagram 交给 yt-dlp 下载，所以这里存原始链接（下载命令据此走 yt-dlp）。
+        variants: vec![VideoVariant {
+            url: normalized,
+            label,
+            duration,
+        }],
+    })
+}
+
+/// 按平台解析视频信息。
+pub async fn resolve_video(link: &str) -> Result<VideoInfo, String> {
+    match video_platform(link) {
+        "instagram" => resolve_instagram_video(link).await,
+        "x" => resolve_x_video(link).await,
+        _ => Err("只支持 X / Twitter 和 Instagram 的视频链接".into()),
+    }
+}
+
+/// 下载原始字节（视频用，不做图片转码）。
+pub async fn download_raw(url: &str, timeout_secs: u64, prefer_proxy: bool) -> Result<Vec<u8>, String> {
+    let response = request(url, timeout_secs, prefer_proxy)
+        .await
+        .map_err(|err| format!("下载失败（{err}）"))?;
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|err| format!("下载失败（{err}）"))?
+        .to_vec();
+    if bytes.is_empty() {
+        return Err("下载失败（内容为空）".into());
+    }
+    Ok(bytes)
+}
+
+/// 用 yt-dlp 把视频下载到指定路径（路径可无扩展名，会自动补），返回实际落盘路径。
+pub fn download_with_yt_dlp(link: &str, target: &str) -> Result<String, String> {
+    run_yt_dlp(&[
+        "--no-playlist",
+        "--no-warnings",
+        "-f",
+        "bv*+ba/b",
+        "--merge-output-format",
+        "mp4",
+        "-o",
+        target,
+        link,
+    ])?;
+    // yt-dlp 会自动补扩展名，这里按常见格式找实际文件。
+    for ext in ["", ".mp4", ".webm", ".mkv", ".mov", ".m4v"] {
+        let candidate = format!("{target}{ext}");
+        if std::path::Path::new(&candidate).exists() {
+            return Ok(candidate);
+        }
+    }
+    Err("yt-dlp 已完成，但没有找到保存的文件".into())
 }
 
 pub fn same_place(left: &str, right: &str) -> bool {
@@ -780,7 +1164,7 @@ pub fn restore_exif_text(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{pick_recent, restore_exif_text, strip_furigana, Wallpaper};
+    use super::{parse_fx, parse_vx, pick_recent, restore_exif_text, strip_furigana, x_status_id, Wallpaper};
 
     fn sample() -> Vec<Wallpaper> {
         (0..8)
@@ -815,5 +1199,64 @@ mod tests {
         assert_eq!(strip_furigana("番号(ばんごう)"), "番号");
         assert_eq!(strip_furigana("ひまわり"), "ひまわり");
         assert_eq!(strip_furigana("会(あ)う"), "会う");
+    }
+
+    #[test]
+    fn x_status_id_is_extracted() {
+        assert_eq!(x_status_id("https://x.com/foo/status/1234567890"), Some("1234567890".into()));
+        assert_eq!(x_status_id("https://twitter.com/foo/status/12345/photo/1"), Some("12345".into()));
+        assert_eq!(x_status_id("https://x.com/i/status/789012"), Some("789012".into()));
+        assert_eq!(x_status_id("https://x.com/foo/notastatus/123"), None);
+    }
+
+    #[test]
+    fn fx_video_is_parsed() {
+        let json = serde_json::json!({
+            "code": 200,
+            "tweet": {
+                "author": {"name": "Example", "screen_name": "ex"},
+                "text": "hello video",
+                "media": {
+                    "videos": [
+                        {
+                            "url": "https://video.twimg.com/a.mp4",
+                            "width": 1280,
+                            "height": 720,
+                            "duration": 12.5,
+                            "thumbnail_url": "https://pbs.twimg.com/thumb.jpg"
+                        }
+                    ]
+                }
+            }
+        });
+        let info = parse_fx(&json).expect("fx parse");
+        assert_eq!(info.author, "Example");
+        assert_eq!(info.handle, "ex");
+        assert_eq!(info.variants.len(), 1);
+        assert_eq!(info.variants[0].label, "1280 × 720");
+        assert_eq!(info.variants[0].duration, Some(12.5));
+    }
+
+    #[test]
+    fn vx_video_is_parsed() {
+        let json = serde_json::json!({
+            "user_name": "Example",
+            "user_screen_name": "ex",
+            "text": "hello video",
+            "media_extended": [
+                {"type": "photo", "url": "https://pbs.twimg.com/p.jpg"},
+                {
+                    "type": "video",
+                    "url": "https://video.twimg.com/b.mp4",
+                    "thumbnail_url": "https://pbs.twimg.com/thumb.jpg",
+                    "size": {"width": 640, "height": 360}
+                }
+            ]
+        });
+        let info = parse_vx(&json).expect("vx parse");
+        assert_eq!(info.author, "Example");
+        assert_eq!(info.variants.len(), 1);
+        assert_eq!(info.variants[0].label, "640 × 360");
+        assert!(info.variants[0].duration.is_none());
     }
 }

@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "build:dmg": "npm run tauri -- build --bundles dmg",
+    "build:app": "npm run tauri -- build --bundles app",
     "tauri": "PATH=\"$HOME/.cargo/bin:$PATH\" tauri"
   },
   "dependencies": {

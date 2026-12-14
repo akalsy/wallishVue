@@ -8,6 +8,7 @@ const props = defineProps({
   wallpaperSource: { type: String, default: "auto" },
   wordRefresh: { type: Number, default: 30 },
   autostart: { type: Boolean, default: false },
+  keyword: { type: String, default: "" },
   saving: { type: Boolean, default: false },
   error: { type: String, default: "" },
 });
@@ -53,7 +54,7 @@ const sources = [
   { id: "wallhaven", label: "壁纸站", proxy: true },
 ];
 
-const draft = ref({ ...props.box, level: props.level, wallpaperSource: props.wallpaperSource, wordRefresh: props.wordRefresh, autostart: props.autostart });
+const draft = ref({ ...props.box, level: props.level, wallpaperSource: props.wallpaperSource, wordRefresh: props.wordRefresh, autostart: props.autostart, keyword: props.keyword });
 const hidden = computed(() => draft.value.caption === false);
 const dirty = computed(() => {
   const left = draft.value;
@@ -66,7 +67,8 @@ const dirty = computed(() => {
     left.level !== props.level ||
     left.wallpaperSource !== props.wallpaperSource ||
     Number(left.wordRefresh) !== Number(props.wordRefresh) ||
-    Boolean(left.autostart) !== Boolean(props.autostart)
+    Boolean(left.autostart) !== Boolean(props.autostart) ||
+    String(left.keyword || "").trim() !== String(props.keyword || "").trim()
   );
 });
 
@@ -127,6 +129,15 @@ function patch(part) {
           </button>
         </div>
         <p class="wallish-settings__hint">标「需代理」的源（壁纸站）需开着代理才能用；其余可直连。自动=必应→风景图→二次元→壁纸站→随拍，谁先成功用谁。改完下次换壁纸生效。</p>
+        <p class="wallish-settings__label">壁纸关键词</p>
+        <input
+          class="wallish-settings__keyword"
+          type="text"
+          placeholder="如 nature、city、猫… 留空=不按关键词"
+          :value="draft.keyword"
+          @input="patch({ keyword: $event.target.value })"
+        />
+        <p class="wallish-settings__hint">关键词走「壁纸站」(需代理) 搜索：设了关键词，点「随机壁纸」会优先按它找图，找不到再退回所选来源；留空则正常随机。</p>
         <label class="wallish-settings__toggle">
           <span>不显示词条</span>
           <input

@@ -65,6 +65,12 @@ fn normalize_source(source: &str) -> String {
     }
 }
 
+/// 关键词：压缩空白、去首尾、最多 40 个字符。
+fn normalize_keyword(keyword: &str) -> String {
+    let collapsed = keyword.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(40).collect()
+}
+
 /// 判断某个下载地址是否更适合走代理（离线补下载时用，避免先干等直连超时）。
 fn url_prefers_proxy(url: &str) -> bool {
     url.contains("wallhaven")
@@ -124,6 +130,9 @@ struct SavedState {
     level: String,
     #[serde(default = "default_source")]
     wallpaper_source: String,
+    /// 壁纸关键词，仅 Wallhaven 搜索生效。
+    #[serde(default)]
+    keyword: String,
 }
 
 impl Default for SavedState {
@@ -145,6 +154,7 @@ impl Default for SavedState {
             photo_url: None,
             level: default_level(),
             wallpaper_source: default_source(),
+            keyword: String::new(),
         }
     }
 }
@@ -163,6 +173,7 @@ struct ViewState {
     error: Option<String>,
     level: String,
     wallpaper_source: String,
+    keyword: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -336,6 +347,7 @@ fn view_of(dir: &Path, saved: &SavedState) -> ViewState {
         error: saved.error.clone(),
         level: saved.level.clone(),
         wallpaper_source: saved.wallpaper_source.clone(),
+        keyword: saved.keyword.clone(),
     }
 }
 
@@ -552,6 +564,7 @@ async fn fetch_past_photo(
 async fn try_provider(
     provider: &str,
     random: bool,
+    keyword: &str,
     avoid_copyright: &str,
     avoid_url: &str,
     previous: &[u8],
@@ -572,7 +585,7 @@ async fn try_provider(
             }
         }
         "wallhaven" => {
-            let images = fetch::list_wallhaven(24).await;
+            let images = fetch::list_wallhaven(24, keyword).await;
             if images.is_empty() {
                 return Err("Wallhaven 没有返回壁纸".into());
             }
@@ -608,11 +621,12 @@ async fn try_provider(
 async fn pick_wallpaper(
     source: &str,
     random: bool,
+    keyword: &str,
     avoid_copyright: &str,
     avoid_url: &str,
     previous: &[u8],
 ) -> Result<(String, String, Vec<u8>), String> {
-    let providers: &[&str] = match source {
+    let base: &[&str] = match source {
         "photo" => &["photo"],
         "anime" => &["anime"],
         "bing" => &["bing"],
@@ -620,9 +634,17 @@ async fn pick_wallpaper(
         "picsum" => &["picsum"],
         _ => &["bing", "photo", "anime", "wallhaven", "picsum"],
     };
+    // 设了关键词就把 Wallhaven 提前（只有它支持搜索），失败再退回所选来源的顺序。
+    let providers: Vec<&str> = if keyword.trim().is_empty() || base[0] == "wallhaven" {
+        base.to_vec()
+    } else {
+        let mut list = vec!["wallhaven"];
+        list.extend(base.iter().copied().filter(|name| *name != "wallhaven"));
+        list
+    };
     let mut first_error = None;
     for provider in providers {
-        match try_provider(provider, random, avoid_copyright, avoid_url, previous).await {
+        match try_provider(provider, random, keyword, avoid_copyright, avoid_url, previous).await {
             Ok(result) => return Ok(result),
             Err(err) => {
                 if first_error.is_none() {
@@ -640,12 +662,13 @@ async fn switch_wallpaper(app: AppHandle, state: State<'_, AppState>, random: bo
     let mut core = state.core.lock().await;
     let level = core.saved.level.clone();
     let wallpaper_source = normalize_source(&core.saved.wallpaper_source);
+    let keyword = core.saved.keyword.clone();
     let word = fetch::fetch_level_word(&level).await?;
     let avoid_copyright = core.saved.copyright.clone().unwrap_or_default();
     let avoid_url = core.saved.photo_url.clone().unwrap_or_default();
     let previous = fs::read(dir.join("wallpaper-clean.jpg")).unwrap_or_default();
     let (photo_url, copyright, bytes) =
-        pick_wallpaper(&wallpaper_source, random, &avoid_copyright, &avoid_url, &previous).await?;
+        pick_wallpaper(&wallpaper_source, random, &keyword, &avoid_copyright, &avoid_url, &previous).await?;
     let clean = dir.join("wallpaper-clean.jpg");
     let part = dir.join("wallpaper-clean.jpg.part");
     fs::write(&part, &bytes).map_err(|err| err.to_string())?;
@@ -669,6 +692,7 @@ async fn switch_wallpaper(app: AppHandle, state: State<'_, AppState>, random: bo
         photo_url: Some(photo_url),
         level,
         wallpaper_source,
+        keyword,
     };
     write_saved(&dir, &core.saved)?;
     plate_from_clean(&dir, &core.saved, &clean)
@@ -681,6 +705,127 @@ async fn set_wallpaper_source(app: AppHandle, state: State<'_, AppState>, source
     core.saved.wallpaper_source = normalize_source(&source);
     write_saved(&dir, &core.saved)?;
     Ok(view_of(&dir, &core.saved))
+}
+
+#[tauri::command]
+async fn set_wallpaper_keyword(app: AppHandle, state: State<'_, AppState>, keyword: String) -> Result<ViewState, String> {
+    let dir = app_dir(&app)?;
+    let mut core = state.core.lock().await;
+    core.saved.keyword = normalize_keyword(&keyword);
+    write_saved(&dir, &core.saved)?;
+    Ok(view_of(&dir, &core.saved))
+}
+
+/// 把文件名里的非法字符换掉，并确保以 .mp4 结尾。
+fn safe_file_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|ch| match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            ch if ch.is_control() => '_',
+            ch => ch,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.').trim().to_string();
+    if trimmed.is_empty() {
+        "x-video.mp4".into()
+    } else if trimmed.to_lowercase().ends_with(".mp4") {
+        trimmed
+    } else {
+        format!("{trimmed}.mp4")
+    }
+}
+
+#[tauri::command]
+async fn video_info(link: String) -> Result<fetch::VideoInfo, String> {
+    fetch::resolve_video(link.trim()).await
+}
+
+#[tauri::command]
+async fn video_download(app: AppHandle, url: String, file_name: String) -> Result<String, String> {
+    let platform = fetch::video_platform(&url);
+    let picked = app
+        .dialog()
+        .file()
+        .set_file_name(&safe_file_name(&file_name))
+        .blocking_save_file();
+    let Some(target) = picked else {
+        return Err("已取消保存".into());
+    };
+    let path = target.into_path().map_err(|_| "保存位置不可用".to_string())?;
+    if platform == "instagram" {
+        let target_str = path.to_string_lossy().to_string();
+        return fetch::download_with_yt_dlp(&url, &target_str);
+    }
+    let bytes = fetch::download_raw(&url, 300, true).await?;
+    fs::write(&path, &bytes).map_err(|err| format!("写入失败（{err}）"))?;
+    Ok(path.display().to_string())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchHit {
+    id: String,
+    url: String,
+    thumb_url: String,
+    label: String,
+}
+
+/// 首页搜索：按关键词找壁纸，缩略图在服务端下载并转成 data URL。
+/// （缩略图域名 w.wallhaven.cc 在浏览器里可能直连不通，交给后端走代理更可靠。）
+#[tauri::command]
+async fn search_wallpapers(keyword: String, count: Option<u8>) -> Result<Vec<SearchHit>, String> {
+    let query = normalize_keyword(&keyword);
+    if query.is_empty() {
+        return Err("先输入要搜索的关键词".into());
+    }
+    let hits = fetch::search_wallhaven(&query, count.unwrap_or(18)).await;
+    if hits.is_empty() {
+        return Err("没有搜到壁纸（关键词太窄，或代理没开）".into());
+    }
+    let mut out = Vec::with_capacity(hits.len());
+    for hit in hits {
+        let thumb_url = match fetch::download_image(&hit.thumb, 12, true).await {
+            Ok(bytes) => data_url(&bytes),
+            Err(_) => String::new(),
+        };
+        out.push(SearchHit {
+            id: hit.id,
+            url: hit.url,
+            thumb_url,
+            label: hit.label,
+        });
+    }
+    Ok(out)
+}
+
+/// 应用搜索里选中的那张壁纸（按直链下载、转 JPEG、换桌面，并保留当前词条）。
+#[tauri::command]
+async fn use_searched_wallpaper(app: AppHandle, state: State<'_, AppState>, url: String, label: String) -> Result<Plate, String> {
+    let dir = app_dir(&app)?;
+    let mut core = state.core.lock().await;
+    let bytes = fetch::download_image(&url, 40, url_prefers_proxy(&url)).await?;
+    let clean = dir.join("wallpaper-clean.jpg");
+    let part = dir.join("wallpaper-clean.jpg.part");
+    fs::write(&part, &bytes).map_err(|err| err.to_string())?;
+    fs::rename(&part, &clean).map_err(|err| err.to_string())?;
+    fs::write(dir.join("wallpaper-clean.txt"), format!("bing:{url}")).map_err(|err| err.to_string())?;
+    let lines = ensure_caption(&mut core.saved).await;
+    core.saved.caption_lines = Some(lines);
+    core.saved.source = "bing".into();
+    core.saved.photo_url = Some(url);
+    core.saved.image_id = core.saved.photo_url.clone();
+    core.saved.image_path = Some(clean.display().to_string());
+    core.saved.copyright = Some(if label.trim().is_empty() {
+        "Wallhaven".into()
+    } else {
+        format!("Wallhaven · {}", label.trim())
+    });
+    core.saved.copyright_url = None;
+    core.saved.favorite_id = None;
+    core.saved.error = None;
+    write_saved(&dir, &core.saved)?;
+    plate_from_clean(&dir, &core.saved, &clean)
 }
 
 #[tauri::command]
@@ -847,6 +992,31 @@ fn list_favorites(app: AppHandle) -> Result<Vec<FavoriteItem>, String> {
             }
         })
         .collect())
+}
+
+fn counters_path(dir: &Path) -> PathBuf {
+    dir.join("counters.json")
+}
+
+/// 计数数据（喝水、俯卧撑、花销…）的字段结构由前端定义，Rust 只负责整份读写，
+/// 以后前端加字段不用再来改结构体。
+#[tauri::command]
+fn load_counters(app: AppHandle) -> Result<serde_json::Value, String> {
+    let dir = app_dir(&app)?;
+    let Ok(text) = fs::read_to_string(counters_path(&dir)) else {
+        return Ok(serde_json::Value::Null);
+    };
+    Ok(serde_json::from_str::<serde_json::Value>(&text).unwrap_or(serde_json::Value::Null))
+}
+
+#[tauri::command]
+fn save_counters(app: AppHandle, data: serde_json::Value) -> Result<(), String> {
+    let dir = app_dir(&app)?;
+    let text = serde_json::to_string_pretty(&data).map_err(|err| err.to_string())?;
+    // 先写临时文件再改名，避免写到一半退出把历史记录弄坏。
+    let temp = dir.join("counters.json.tmp");
+    fs::write(&temp, text).map_err(|err| err.to_string())?;
+    fs::rename(&temp, counters_path(&dir)).map_err(|err| err.to_string())
 }
 
 #[tauri::command]
@@ -1247,6 +1417,11 @@ pub fn run() {
             set_word_box,
             set_word_level,
             set_wallpaper_source,
+            set_wallpaper_keyword,
+            video_info,
+            video_download,
+            search_wallpapers,
+            use_searched_wallpaper,
             get_autostart,
             set_autostart,
             quit_app,
@@ -1254,6 +1429,8 @@ pub fn run() {
             lookup_word,
             preview_wallpaper,
             confirm_wallpaper,
+            load_counters,
+            save_counters,
             list_favorites,
             save_favorite,
             remove_favorite,
