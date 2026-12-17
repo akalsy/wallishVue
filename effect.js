@@ -63,7 +63,17 @@ effect(() => {
   realAge = obj.age + 1;   // 读取 obj.age → track 会把这个 effect 注册到 age 的 dep
 });
 
-console.log(realAge);      // 31 
 
-obj.age = 31;              // 触发 trigger → 重新执行上面的 effect
-console.log(realAge);      // 32
+const obj1 = {
+  fn: function () {},          // 1. 函数丢失
+  u: undefined,                // 2. undefined 丢失
+  sym: Symbol('s'),            // 3. Symbol 丢失
+  date: new Date(),            // 4. Date 变字符串，失去方法
+  reg: /abc/g,                 // 5. RegExp 变空对象 {}
+  map: new Map([['k', 'v']]),  // 6. Map/Set 变空对象 {}
+  nan: NaN,                    // 7. NaN/Infinity 变 null
+  inf: Infinity,
+};   
+obj1.self = obj1;
+
+console.log(JSON.parse(JSON.stringify(obj1)));
